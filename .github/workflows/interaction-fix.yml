@@ -1,0 +1,74 @@
+name: Starling Interaction FIX
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+
+    env:
+      CARGO_BUILD_JOBS: "3"
+
+    defaults:
+      run:
+        working-directory: source
+
+    steps:
+      - name: Download patch
+        uses: actions/checkout@v4
+        with:
+          path: patch-input
+
+      - name: Download Starling 0.9.3
+        uses: actions/checkout@v4
+        with:
+          repository: starling-client/starling
+          ref: e8f7d1528fd3384287110e52b62f770e0bae0df6
+          path: source
+
+      - name: Apply interaction fix
+        run: |
+          git apply --check ../patch-input/interaction_fix.patch
+          git apply ../patch-input/interaction_fix.patch
+          git diff --check
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Install Android SDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;35.0.0" "platforms;android-36" "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        run: |
+          bash tools/ci/rustup_install.sh --profile minimal --component rust-src --target aarch64-linux-android
+          cargo install cargo-ndk --version 3.5.4 --locked
+
+      - name: Prepare native libraries
+        run: python3 tools/android_native_sdk.py prepare
+
+      - name: Build APK
+        env:
+          RUSTFLAGS: "-C prefer-dynamic"
+        run: |
+          python3 packaging/android/build_apk.py --abi arm64-v8a --profile quick --preview
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Starling-Interaction-FIX-ARM64
+          path: source/target/android/starling-*.apk
+          if-no-files-found: error
+          retention-days: 7
