@@ -1,0 +1,202 @@
+--- a/crates/sunrise-gameplay/src/game/items/item_actions_server.rs
++++ b/crates/sunrise-gameplay/src/game/items/item_actions_server.rs
+@@ -2,6 +2,56 @@
+ use sunrise_gameplay_common::game::native_hooks;
+ 
+ impl crate::game::ServerGame<'_> {
++    /// Record the actual acting player's click on an Interaction, without damaging it.
++    /// The records are the live NBT fields read and cleared by command functions.
++    pub(in crate::game) fn record_interaction_click(&mut self, id: i32, attack: bool) -> Option<bool> {
++        let commands::Target::Other(entity_id) = self.level_entity(id)? else {
++            return None;
++        };
++        let index = self
++            .server
++            .others
++            .0
++            .iter()
++            .position(|o| o.id == entity_id && o.interaction.is_some())?;
++        let response = self.server.others.0[index].interaction?.response;
++        let action = sunrise_gameplay_common::game::interactions_common::PlayerAction {
++            player: self.acting_player_uuid(),
++            timestamp: self.common.world.game_time,
++        };
++        self.server.others.0.update(index, |entity| {
++            if let Some(state) = &mut entity.interaction {
++                if attack {
++                    state.attack = Some(action);
++                } else {
++                    state.interaction = Some(action);
++                }
++            }
++        });
++        let trigger = if attack {
++            "minecraft:player_hurt_entity"
++        } else {
++            "minecraft:player_interacted_with_entity"
++        };
++        self.load_advancements();
++        let target = commands::Target::Other(entity_id);
++        let mut view = self.entity_view_of(target);
++        if self.common.adv.tree.may_test_nbt(trigger) {
++            view.nbt = self.command_target_nbt(target);
++        }
++        if attack {
++            self.player_hit(&view, "minecraft:player_attack", None, 1.0);
++        } else {
++            let stack = self
++                .common
++                .held()
++                .cloned()
++                .unwrap_or_else(|| ItemStack::new("minecraft:air", 0));
++            self.trigger_item_entity(trigger, &stack, &view);
++        }
++        Some(response)
++    }
++
+     /// Asks the mods whether the acting guest may empty `stack` at `pos`
+     /// (`native_bucket_empty`): true when one cancelled it. A game's own
+     /// player is not asked.
+@@ -88,6 +138,14 @@
+             {
+                 return Ok(self.interaction_consumed(answer));
+             }
++            if matches!(entity, commands::Target::Other(_))
++                && let Some(response) = self.record_interaction_click(id, false)
++            {
++                if response {
++                    self.swing_arm();
++                }
++                return Ok(true);
++            }
+             if matches!(entity, commands::Target::General(_)) {
+                 // A plain Entity has no default interaction. A pass stays on this row.
+                 return Ok(false);
+--- a/crates/sunrise-gameplay/src/game/network/lan_actions/interaction_server.rs
++++ b/crates/sunrise-gameplay/src/game/network/lan_actions/interaction_server.rs
+@@ -143,6 +143,16 @@
+             let (lo, hi) = corners(f.bounds());
+             return Some((lo, hi, at(f.core.position)));
+         }
++        if let Some(o) = self
++            .server
++            .others
++            .0
++            .iter()
++            .find(|o| o.id == id && o.interaction.is_some())
++        {
++            let (lo, hi) = corners(o.display_marker_or_interaction_bounds()?);
++            return Some((lo, hi, at(o.position)));
++        }
+         let row = self.common.general_row(id)?;
+         let (lo, hi) = corners(sunrise_gameplay_common::game::entity::Entity::bounds(row));
+         Some((lo, hi, at(row.core.position)))
+@@ -241,6 +251,16 @@
+         }
+         if self.cannot_attack(id) {
+             return Ok(Struck::Stopped);
++        }
++        if matches!(
++            self.level_entity(id),
++            Some(crate::game::commands::Target::Other(_))
++        ) && matches!(
++                self.as_guest_at(gi, conn, |g| g.record_interaction_click(id, true)),
++                Ok(Some(_))
++            )
++        {
++            return Ok(Struck::Landed);
+         }
+         if let Some(victim) = self.pvp_victim(conn, id) {
+             let Ok(Some(strike)) = self.as_guest_at(gi, conn, |g| g.pvp_strike(id as u32)) else {
+--- a/crates/sunrise-gameplay/src/game/entities/melee.rs
++++ b/crates/sunrise-gameplay/src/game/entities/melee.rs
+@@ -76,6 +76,9 @@
+             return false;
+         }
+         if let Some(hit) = self.server_crosshair_entity_hit() {
++            if self.record_interaction_click(hit.id, true).is_some() {
++                return true;
++            }
+             if self
+                 .common
+                 .entities
+--- a/crates/sunrise-gameplay/src/game/player_server.rs
++++ b/crates/sunrise-gameplay/src/game/player_server.rs
+@@ -292,6 +292,13 @@
+         for row in self.common.entities.general.rows.iter() {
+             if row.is_pickable() {
+                 emit(row.core.id, row.bounds(), 0.0);
++            }
++        }
++        for o in self.server.others.0.iter() {
++            if o.interaction.is_some()
++                && let Some(bounds) = o.display_marker_or_interaction_bounds()
++            {
++                emit(o.id, bounds, 0.0);
+             }
+         }
+         for p in self.common.entities.paintings.iter() {
+--- a/crates/sunrise-gameplay/src/game/administration/commands/execute_server.rs
++++ b/crates/sunrise-gameplay/src/game/administration/commands/execute_server.rs
+@@ -328,6 +328,19 @@
+             Some("target") | Some("attacker") => {
+                 let attacker = c.literals.last().is_some_and(|l| l == "attacker");
+                 match entity {
++                    Target::Other(id) => self
++                        .server
++                        .others
++                        .0
++                        .iter()
++                        .find(|o| o.id == id)
++                        .and_then(|o| o.interaction)
++                        .and_then(|i| if attacker { i.attack } else { i.interaction })
++                        .and_then(|action| {
++                            self.target_by_uuid(sunrise_sim::lan::playerdata::ints_uuid(action.player))
++                        })
++                        .into_iter()
++                        .collect(),
+                     Target::Mob(id) => self
+                         .common
+                         .entities
+--- a/crates/sunrise-client/src/cut_layout/game/entities/interaction_data_tests.rs
++++ b/crates/sunrise-client/src/cut_layout/game/entities/interaction_data_tests.rs
+@@ -81,6 +81,39 @@
+         );
+         assert_eq!(tag.get("UUID"), Some(&Tag::IntArray(vec![66, 0, 0, 1])));
+         assert_eq!(game.server.others.0[0].position, Vec3::new(4.5, 100.0, 4.5));
++
++        // Use the same named-target entry point as an incoming interact packet.
++        use sunrise_gameplay_common::game::InteractTarget;
++        assert!(run(game, &format!("data remove entity {EDITED} attack")).0);
++        let uuid = game.acting_player_uuid();
++        let time = game.world.game_time;
++        assert!(game
++            .interact_entity(Some(InteractTarget {
++                id: id as i32,
++                location: [0.0, 0.5, 0.0],
++            }))
++            .unwrap());
++        let target = sunrise_gameplay_common::game::commands_common::Target::Other(id);
++        let tag = game.command_target_nbt(target).unwrap();
++        let click = tag.get("interaction").expect("right click saved");
++        assert_eq!(click.get("player"), Some(&Tag::IntArray(uuid.to_vec())));
++        assert_eq!(click.get("timestamp"), Some(&Tag::Long(time)));
++        assert!(tag.get("attack").is_none());
++        assert!(run(game, &format!("data remove entity {EDITED} interaction")).0);
++        assert!(game.command_target_nbt(target).unwrap().get("interaction").is_none());
++
++        // Aim at the box with the authoritative ray and attack it.
++        assert!(game.run_command("tp @s 4.5 98.8 2.5 0 0"));
++        assert_eq!(game.server_crosshair_entity_hit().map(|hit| hit.id), Some(id as i32));
++        assert!(game.attack());
++        let tag = game.command_target_nbt(target).unwrap();
++        assert_eq!(
++            tag.get("attack").unwrap().get("player"),
++            Some(&Tag::IntArray(uuid.to_vec()))
++        );
++        assert!(tag.get("interaction").is_none());
++        assert!(run(game, &format!("data remove entity {EDITED} attack")).0);
++        assert!(game.command_target_nbt(target).unwrap().get("attack").is_none());
+     });
+ }
+ 
